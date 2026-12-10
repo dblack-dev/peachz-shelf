@@ -2610,12 +2610,44 @@
     // =====================================================================
     // FIRESTORE DATA LOADERS
     // =====================================================================
+    const ORIGINAL_META_STORAGE_KEY = 'peachz_shelf_original_meta_v1';
+
+    function getOriginalMetaMap() {
+      try {
+        const raw = localStorage.getItem(ORIGINAL_META_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+
+    function saveOriginalMetaLocal(novelId, isOriginal, originalType) {
+      if (!novelId) return;
+      try {
+        const map = getOriginalMetaMap();
+        if (isOriginal) {
+          map[novelId] = { isOriginal: true, originalType: originalType || 'normal' };
+        } else {
+          delete map[novelId];
+        }
+        localStorage.setItem(ORIGINAL_META_STORAGE_KEY, JSON.stringify(map));
+      } catch {}
+    }
+
     async function loadNovels() {
       if (!state.user) return;
       try {
         const q = query(collection(db, 'users', state.user.uid, 'readerNovels'), orderBy('updatedAt', 'desc'));
         const snap = await getDocs(q);
-        state.novels = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        const localOrigMap = getOriginalMetaMap();
+        state.novels = snap.docs.map((d) => {
+          const data = d.data();
+          if (typeof data.isOriginal === 'undefined' && localOrigMap[d.id]) {
+            return { id: d.id, ...data, ...localOrigMap[d.id] };
+          }
+          return { id: d.id, ...data };
+        });
         renderLibrary();
         checkShelfIncomingHandoff();
       } catch (err) {
@@ -4402,14 +4434,24 @@
       btn.disabled = true;
 
       try {
+        const { isOriginal, originalType, ...compatBaseFields } = baseFields;
         if (state.editingNovelId) {
-          await updateDoc(doc(db, 'users', state.user.uid, 'readerNovels', state.editingNovelId), baseFields);
+          const docRef = doc(db, 'users', state.user.uid, 'readerNovels', state.editingNovelId);
+          try {
+            await updateDoc(docRef, baseFields);
+          } catch (firstErr) {
+            if (firstErr?.code === 'permission-denied') {
+              await updateDoc(docRef, compatBaseFields);
+            } else {
+              throw firstErr;
+            }
+          }
+          saveOriginalMetaLocal(state.editingNovelId, isOriginal, originalType);
           const target = state.novels.find((n) => n.id === state.editingNovelId);
           if (target) Object.assign(target, baseFields);
           showToast('บันทึกข้อมูลเรื่องแล้ว');
         } else {
-          const payload = {
-            ...baseFields,
+          const commonExtra = {
             notes: '',
             chapterCount: 0,
             lastChapterId: '',
@@ -4418,7 +4460,21 @@
             lastScrollRatio: 0,
             createdAt: now
           };
-          const ref = await addDoc(collection(db, 'users', state.user.uid, 'readerNovels'), payload);
+          const payload = { ...baseFields, ...commonExtra };
+          let ref;
+          try {
+            ref = await addDoc(collection(db, 'users', state.user.uid, 'readerNovels'), payload);
+          } catch (firstErr) {
+            if (firstErr?.code === 'permission-denied') {
+              ref = await addDoc(collection(db, 'users', state.user.uid, 'readerNovels'), {
+                ...compatBaseFields,
+                ...commonExtra
+              });
+            } else {
+              throw firstErr;
+            }
+          }
+          saveOriginalMetaLocal(ref.id, isOriginal, originalType);
           state.novels.unshift({ id: ref.id, ...payload });
           showToast('เพิ่มเรื่องใหม่แล้ว');
         }
